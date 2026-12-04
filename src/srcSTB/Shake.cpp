@@ -22,6 +22,25 @@ inline bool isInvalidProjectedCenter(const Pt2D &center) {
   }
   return (x <= kProjectFailSentinel || y <= kProjectFailSentinel);
 }
+
+// The center may lie outside an inactive view while the reconstructed bubble still covers pixels in it.
+static PixelRange bubbleResidualRange(const Pt2D &center, double dx, double dy,
+                                      int rows, int cols) {
+  const double width = std::round(2.0 * dx);
+  const double height = std::round(2.0 * dy);
+  if (rows <= 0 || cols <= 0 || isInvalidProjectedCenter(center) ||
+      !std::isfinite(width) || !std::isfinite(height) || width < 1 || height < 1)
+    return PixelRange{1, 0, 1, 0};
+
+  // Retain the existing rounded, half-open footprint, clipping before integer conversion.
+  const double left = std::round(center[0] - (width - 1) / 2.0);
+  const double top = std::round(center[1] - (height - 1) / 2.0);
+  const auto clip = [](double x, int limit) {
+    return static_cast<int>(std::clamp(x, 0.0, static_cast<double>(limit)));
+  };
+  return PixelRange{clip(top, rows), clip(top + height, rows),
+                    clip(left, cols), clip(left + width, cols)};
+}
 } // namespace
 
 // ---------------------------------------------------
@@ -229,7 +248,9 @@ void Shake::calResidueImage(const std::vector<std::unique_ptr<Object3D>> &objs,
 
       // Compute and clamp ROI bounds to the image
       // projection size: one object size
-      const PixelRange roi = calROIBound(k, cx, cy, dx, dy);
+      const PixelRange roi = output_ipr && _obj_cfg.kind() == ObjectKind::Bubble
+                                 ? bubbleResidualRange(pt_center, dx, dy, res.getDimRow(), res.getDimCol())
+                                 : calROIBound(k, cx, cy, dx, dy);
       if (roi.row_max < roi.row_min || roi.col_max < roi.col_min)
         continue; // empty ROI
 
