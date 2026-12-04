@@ -1,6 +1,8 @@
 import matplotlib
 matplotlib.use('Agg') # MUST be first
 import matplotlib.pyplot as plt
+import hashlib
+import json
 import os
 import sys
 import time
@@ -281,6 +283,12 @@ class TrackingView(QWidget):
         self._loading_result_key = None
         self.active_run_config_path = None
         self.active_result_key = None
+        self.active_resume_frame = None
+        self._active_output_dir = None
+        self._paused_checkpoint_frame = None
+        self._pause_force_armed = False
+        self._backend_event_buffer = ""
+        self._checkpoint_identity_available = False
         
         # Cache for statistics
         self.cached_proj_path = None
@@ -780,6 +788,15 @@ class TrackingView(QWidget):
         path_layout.addLayout(output_row)
 
         self.lpt_output_path_edit.editingFinished.connect(self._refresh_selected_results)
+        self.resume_checkpoint_cb = QCheckBox(
+            "Resume latest safe checkpoint"
+        )
+        self.resume_checkpoint_cb.setChecked(False)
+        self.resume_checkpoint_cb.setToolTip(
+            "Resume from the newest complete frame-boundary checkpoint in "
+            "the configured output folder."
+        )
+        path_layout.addWidget(self.resume_checkpoint_cb)
         layout.addWidget(path_group)
 
         # Execution Controls
@@ -796,8 +813,8 @@ class TrackingView(QWidget):
         """)
         self.run_btn.clicked.connect(self._run_tracking)
         
-        self.stop_btn = QPushButton(" Stop Execution")
-        self.stop_btn.setIcon(qta.icon("fa5s.stop", color="white"))
+        self.stop_btn = QPushButton(" Pause Safely")
+        self.stop_btn.setIcon(qta.icon("fa5s.pause", color="white"))
         self.stop_btn.setFixedHeight(40)
         self.stop_btn.setStyleSheet("""
             QPushButton { background-color: #990000; color: white; font-weight: bold; border-radius: 4px; }
@@ -958,7 +975,7 @@ class TrackingView(QWidget):
             return os.path.relpath(path, proj_dir).replace("\\", "/")
         return path.replace("\\", "/")
 
-    def _prepare_lpt_run_config(self, proj_dir):
+    def _prepare_lpt_run_config(self, proj_dir, *, checkpoints=False):
         """Create a runtime config without modifying the project's config.txt."""
         source_path = os.path.join(proj_dir, "config.txt")
         if not os.path.isfile(source_path):
@@ -976,9 +993,14 @@ class TrackingView(QWidget):
         if not old:
             raise ValueError("Missing configured output directory")
         os.makedirs(output_dir, exist_ok=True)
-        if os.path.normcase(configured_input(proj_dir, old)) == os.path.normcase(output_dir):
+        changed = False
+        if checkpoints:
+            changed = self._configure_checkpoint_run(proj_dir, lines, section, output_dir)
+        if os.path.normcase(configured_input(proj_dir, old)) != os.path.normcase(output_dir):
+            lines[row] = line.replace(old, self._path_for_runtime_config(output_dir, proj_dir), 1)
+            changed = True
+        if not changed:
             return source_path, output_dir
-        lines[row] = line.replace(old, self._path_for_runtime_config(output_dir, proj_dir), 1)
         # Keep the copy beside the master so all native relative inputs resolve identically.
         with tempfile.NamedTemporaryFile(mode="w", dir=proj_dir, prefix=".openlpt_runtime_",
                                          suffix=".txt", delete=False, encoding="utf-8", newline="") as target:
@@ -998,6 +1020,154 @@ class TrackingView(QWidget):
                 self._append_log(f"Could not remove runtime config {path}: {error}\n")
         self.active_run_config_path = None
 
+    @staticmethod
+    def _sha256_file(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    def _run_identity(self, proj_dir, lines, sections, object_types):
+        count = int(config_value(lines[sections["count"][0]]))
+        if (count < 1 or len(sections["cameras"]) != count or
+                len(sections["images"]) != count or
+                not object_types or len(sections["configs"]) != len(object_types)):
+            raise ValueError("Missing calibration, image list, or object configuration")
+        identity = {
+            "schema_version": 1,
+            "master_config_sha256": self._sha256_file(os.path.join(proj_dir, "config.txt")),
+        }
+        for key, section in (("camera_files", "cameras"), ("image_lists", "images"),
+                             ("object_configs", "configs")):
+            entries = []
+            for row in sections[section]:
+                value = config_value(lines[row])
+                if section == "cameras":
+                    value = value.partition(",")[0].strip()
+                path = configured_input(proj_dir, value)
+                entries.append({"path": os.path.normcase(os.path.abspath(path)),
+                                "sha256": self._sha256_file(path)})
+            identity[key] = entries
+        return identity
+
+    @staticmethod
+    def _checkpoint_required_files(frame, object_type):
+        files = [
+            "CheckpointComplete.txt",
+            f"LongTrackActive_{frame}.csv",
+            f"ShortTrackActive_{frame}.csv",
+            f"LongTrackInactivePending_{frame}.csv",
+            f"ExitTrackPending_{frame}.csv",
+            "run_identity.json",
+        ]
+        if object_type.strip().lower() == "bubble":
+            files.append("BubbleRefExact.bin")
+        return files
+
+    def _latest_complete_checkpoint(self, output_dir, object_types):
+        object_zero = os.path.join(output_dir, "Checkpoints", "object_0")
+        if not os.path.isdir(object_zero):
+            return None
+        candidates = []
+        for name in os.listdir(object_zero):
+            match = re.fullmatch(r"frame_(\d+)", name)
+            if match:
+                candidates.append(int(match.group(1)))
+        for frame in sorted(candidates, reverse=True):
+            folders = [
+                os.path.join(
+                    output_dir,
+                    "Checkpoints",
+                    f"object_{index}",
+                    f"frame_{frame}",
+                )
+                for index in range(len(object_types))
+            ]
+            complete = all(
+                all(
+                    os.path.isfile(os.path.join(folder, required))
+                    for required in self._checkpoint_required_files(
+                        frame, object_types[index]
+                    )
+                )
+                for index, folder in enumerate(folders)
+            )
+            if complete:
+                return frame, folders
+        return None
+
+    def _configure_checkpoint_run(self, proj_dir, lines, sections, output_dir):
+        self.active_resume_frame = None
+        self._checkpoint_identity_available = False
+        want_resume = self.resume_checkpoint_cb.isChecked()
+        identity_path = os.path.join(output_dir, ".openlpt_current_run_identity.json")
+        try:
+            types = [value.strip() for value in config_value(
+                lines[sections["types"][0]]).split(",") if value.strip()]
+            identity = self._run_identity(proj_dir, lines, sections, types)
+        except (KeyError, IndexError, OSError, ValueError) as error:
+            if want_resume:
+                raise ValueError(f"Cannot verify the run identity for safe resume: {error}") from error
+            # Never let an older GUI run's identity label this run's checkpoints.
+            try:
+                os.unlink(identity_path)
+            except FileNotFoundError:
+                pass
+            return False
+
+        # The native parser reads the resume flag and optional tracks directory
+        # immediately after the last object config. Section comments are optional.
+        rows = [i for i in range(sections["configs"][-1] + 1, len(lines))
+                if config_value(lines[i])]
+        changed = False
+        if want_resume:
+            latest = self._latest_complete_checkpoint(output_dir, types)
+            if latest is None:
+                raise ValueError("No complete safe checkpoint with a recorded run identity "
+                                 "was found in the selected output folder.")
+            frame, folders = latest
+            for folder in folders:
+                with open(os.path.join(folder, "run_identity.json"), encoding="utf-8") as stream:
+                    if json.load(stream) != identity:
+                        raise ValueError("Checkpoint inputs do not match the current config, "
+                                         "camera files, image lists, or object configs.")
+            path = self._path_for_runtime_config(folders[0], proj_dir).rstrip("/") + "/"
+            values = [f"1,{frame}", path]
+            if len(rows) > 2:
+                values.append(path)
+            for index, value in enumerate(values):
+                if index < len(rows):
+                    lines[rows[index]] = value + "\n"
+                else:
+                    if lines and not lines[-1].endswith(("\n", "\r")):
+                        lines[-1] += "\n"
+                    lines.append(value + "\n")
+            self.active_resume_frame = frame
+            changed = True
+        elif rows and config_value(lines[rows[0]]).split(",")[0].strip() != "0":
+            # A new GUI run explicitly starts fresh even if the master requests legacy resume.
+            lines[rows[0]] = "0,0\n"
+            changed = True
+
+        with tempfile.NamedTemporaryFile(mode="w", dir=output_dir, delete=False,
+                                         encoding="utf-8", newline="\n") as stream:
+            temp_path = stream.name
+            try:
+                json.dump(identity, stream, indent=2, sort_keys=True)
+                stream.write("\n")
+            except BaseException:
+                stream.close()
+                os.unlink(temp_path)
+                raise
+        try:
+            os.replace(temp_path, identity_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        self._checkpoint_identity_available = True
+        return changed
+
     def _run_tracking(self):
         """Execute OpenLPT.exe with pre-run checks."""
         proj_dir = self.proj_path_edit.text()
@@ -1006,7 +1176,7 @@ class TrackingView(QWidget):
             return
 
         try:
-            config_path, output_dir = self._prepare_lpt_run_config(proj_dir)
+            config_path, output_dir = self._prepare_lpt_run_config(proj_dir, checkpoints=True)
         except Exception as exc:
             self._append_log(f"[Error] Could not prepare LPT run: {exc}\n")
             QMessageBox.warning(self, "Invalid LPT Run Settings", str(exc))
@@ -1049,6 +1219,15 @@ class TrackingView(QWidget):
                  self._append_log(f"[Info] Running: {exe_path} {config_path}\n")
             self._append_log(f"[Info] Logging to: {log_path}\n\n")
             self._append_log(f"[Info] Output folder: {output_dir}\n")
+            if not self._checkpoint_identity_available:
+                self._append_log("[Info] Safe pause and resume unavailable: inputs could not be verified.\n")
+            elif self.active_resume_frame is None:
+                self._append_log("[Info] Resume checkpoint: disabled\n")
+            else:
+                self._append_log(
+                    f"[Info] Resume checkpoint: frame "
+                    f"{self.active_resume_frame}\n"
+                )
         except Exception as e:
             self._discard_runtime_config()
             self._append_log(f"[Error] Failed to create log file: {e}\n")
@@ -1064,6 +1243,27 @@ class TrackingView(QWidget):
         self._completed_frame_ids.clear()
         self._frame_report_mode = self._legacy_frame_report_mode(config_path)
         self._frame_log_buffer = ""
+        self._active_output_dir = output_dir
+        self._paused_checkpoint_frame = None
+        self._pause_force_armed = False
+        self._backend_event_buffer = ""
+        self.stop_btn.setText(" Pause Safely" if self._checkpoint_identity_available else " Stop")
+        self.stop_btn.setIcon(qta.icon("fa5s.pause" if self._checkpoint_identity_available else "fa5s.stop", color="white"))
+        pause_request = os.path.join(output_dir, ".openlpt_pause_requested")
+        try:
+            if os.path.exists(pause_request):
+                os.remove(pause_request)
+        except OSError as exc:
+            self._append_log(f"[Error] Cannot clear stale pause request: {exc}\n")
+            self._discard_runtime_config()
+            self.active_result_key = None
+            self._busy_end('run_tracking')
+            self.run_btn.setEnabled(True)
+            self.stop_btn.setEnabled(False)
+            if self.log_file:
+                self.log_file.close()
+                self.log_file = None
+            return
         if use_python_module:
             # Python -m openlpt <config>
             self.process.start(sys.executable, ["-m", "openlpt", config_path])
@@ -1097,7 +1297,40 @@ class TrackingView(QWidget):
 
     def _stop_tracking(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
+            if self._checkpoint_identity_available and not self._pause_force_armed:
+                if not self._active_output_dir:
+                    self._append_log(
+                        "[Error] Cannot determine the pause-request folder.\n"
+                    )
+                    return
+                pause_request = os.path.join(
+                    self._active_output_dir, ".openlpt_pause_requested"
+                )
+                try:
+                    with open(
+                        pause_request, "w", encoding="utf-8", newline="\n"
+                    ) as stream:
+                        stream.write("pause_after_current_frame\n")
+                except OSError as exc:
+                    self._append_log(
+                        f"[Error] Cannot request safe pause: {exc}\n"
+                    )
+                    return
+                self._pause_force_armed = True
+                self.stop_btn.setText(" Force Stop")
+                self.stop_btn.setIcon(qta.icon("fa5s.stop", color="white"))
+                self._append_log(
+                    "\n[Info] Safe pause requested. OpenLPT will finish the "
+                    "current frame and publish a complete checkpoint. Click "
+                    "Force Stop only if the backend does not respond.\n"
+                )
+                return
+
             self._tracking_stop_requested = True
+            self._append_log(
+                "\n[Warning] Force stopping now; the current frame will not "
+                "be recoverable.\n"
+            )
             self.process.terminate()
             if not self.process.waitForFinished(2000):
                 self.process.kill()
@@ -1393,11 +1626,26 @@ class TrackingView(QWidget):
     def _handle_stdout(self):
         data = self.process.readAllStandardOutput().data().decode(errors='replace')
         self._record_completed_frames(data)
+        self._record_backend_events(data)
         self._append_log(data)
 
     def _handle_stderr(self):
         data = self.process.readAllStandardError().data().decode(errors='replace')
+        self._record_backend_events(data)
         self._append_log(data)
+
+    def _record_backend_events(self, text, flush=False):
+        """Parse backend markers without assuming QProcess chunk boundaries."""
+        combined = self._backend_event_buffer + text
+        lines = combined.splitlines(keepends=True)
+        if not flush and lines and not lines[-1].endswith(("\n", "\r")):
+            self._backend_event_buffer = lines.pop()
+        else:
+            self._backend_event_buffer = ""
+        for line in lines:
+            paused = re.search(r"OPENLPT_PAUSED\s+frame=(\d+)", line)
+            if paused:
+                self._paused_checkpoint_frame = int(paused.group(1))
 
     def _append_log(self, text):
         v_scroll = self.log_text.verticalScrollBar()
@@ -1481,18 +1729,25 @@ class TrackingView(QWidget):
         if self._tracking_wall_start is not None:
             elapsed = time.perf_counter() - self._tracking_wall_start
 
-        stopped = self._tracking_stop_requested
+        self._record_backend_events("", flush=True)
         failed = exit_code != 0 or exit_status == QProcess.ExitStatus.CrashExit
-        status_str = (
-            "after a user stop"
-            if stopped
-            else (f"with exit code {exit_code}" if failed else "successfully")
-        )
+        safely_paused = self._paused_checkpoint_frame is not None and not failed
+        force_stopped = self._tracking_stop_requested and not safely_paused
+        if safely_paused:
+            status_str = (
+                f"safely paused after frame {self._paused_checkpoint_frame}"
+            )
+        elif force_stopped:
+            status_str = "after a forced stop"
+        elif not failed:
+            status_str = "successfully"
+        else:
+            status_str = f"with exit code {exit_code}"
         self._append_log(f"\n[Info] Tracking finished {status_str}.\n")
 
         if elapsed is not None:
             frame_count = len(self._completed_frame_ids)
-            event = "until user stop" if stopped else ("until failure" if failed else "for complete run")
+            event = "until user stop" if force_stopped else ("until safe pause" if safely_paused else ("until failure" if failed else "for complete run"))
             self._append_log(
                 f"[Timing] End-to-end wall time {event}: "
                 f"{self._format_elapsed(elapsed)} ({elapsed:.3f} s).\n"
@@ -1511,12 +1766,36 @@ class TrackingView(QWidget):
                 "result output, and shutdown.\n"
             )
 
+        if safely_paused:
+            self.resume_checkpoint_cb.setChecked(True)
+            self._append_log(
+                f"[Info] Resume latest safe checkpoint is ready at frame "
+                f"{self._paused_checkpoint_frame}.\n"
+            )
+
+        if self._active_output_dir:
+            pause_request = os.path.join(
+                self._active_output_dir, ".openlpt_pause_requested"
+            )
+            try:
+                if os.path.exists(pause_request):
+                    os.remove(pause_request)
+            except OSError as exc:
+                self._append_log(
+                    f"[Warning] Could not clear pause request: {exc}\n"
+                )
+
         if self.log_file:
             self.log_file.close()
             self.log_file = None
 
         self._tracking_wall_start = None
         self._tracking_stop_requested = False
+        self.stop_btn.setText(" Pause Safely")
+        self.stop_btn.setIcon(qta.icon("fa5s.pause", color="white"))
+        self._active_output_dir = None
+        self._pause_force_armed = False
+        self._backend_event_buffer = ""
         self._busy_end('run_tracking')
 
     def _selected_result_context(self):
