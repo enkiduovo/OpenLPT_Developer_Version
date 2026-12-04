@@ -2,6 +2,11 @@
 // IPR.cpp (place these before IPR::runIPR)
 #include <algorithm>
 #include <ctime>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <iostream>
 #include <random>
 #include <type_traits>
@@ -87,6 +92,34 @@ static void setActiveSubset(std::vector<std::shared_ptr<Camera>> &camera_models,
   }
 }
 
+// Local / CI diagnostic only. With the environment unset, no observation files are opened.
+static std::filesystem::path observationPath(int frame, const std::vector<int> &ids,
+                                             int pass, ObjectKind kind) {
+  const char *root = std::getenv("OPENLPT_BUBBLE_TRACE_DIR");
+  if (!root || !*root || kind != ObjectKind::Bubble || frame < 0 || frame > 8)
+    return {};
+  std::ostringstream name;
+  name << "frame" << frame << "-cams";
+  for (const auto id : ids) name << id;
+  name << "-pass" << pass;
+  auto path = std::filesystem::path(root) / name.str();
+  std::filesystem::create_directories(path);
+  return path;
+}
+
+static void observeMatches(const std::filesystem::path &path, const char *stage,
+                           const std::vector<std::unique_ptr<Object3D>> &objects) {
+  if (path.empty()) return;
+  std::ofstream file(path / (std::string(stage) + ".csv"));
+  file.exceptions(std::ios::failbit | std::ios::badbit);
+  file << "index,x,y,z,r\n" << std::setprecision(17);
+  for (std::size_t i = 0; i < objects.size(); ++i) {
+    const auto &obj = static_cast<const Bubble3D &>(*objects[i]);
+    file << i << ',' << obj._pt_center[0] << ',' << obj._pt_center[1] << ','
+         << obj._pt_center[2] << ',' << obj._r3d << '\n';
+  }
+}
+
 // Run one full IPR iteration on the CURRENT active camera set.
 // - Returns newly reconstructed 3D objects (derived from Object3D).
 // - Mutates `images` in-place (residual/mask updates) for active cameras only.
@@ -94,7 +127,8 @@ static void setActiveSubset(std::vector<std::shared_ptr<Camera>> &camera_models,
 // - All indices are GLOBAL cam_id aligned (no compacting).
 static std::vector<std::unique_ptr<Object3D>>
 runSingleIPRIteration(const std::vector<std::shared_ptr<Camera>> &camera_models,
-                      std::vector<Image> &images, ObjectConfig &cfg) {
+                      std::vector<Image> &images, ObjectConfig &cfg,
+                      const std::filesystem::path &trace, bool keep_pixels) {
   std::vector<std::unique_ptr<Object3D>> objs_out;
 
   const auto &ipr = cfg._ipr_param;
@@ -136,6 +170,27 @@ runSingleIPRIteration(const std::vector<std::shared_ptr<Camera>> &camera_models,
   std::cout << " (" << double(t_find2D_end - t_find2D_start) / CLOCKS_PER_SEC
             << " s)" << "\n";
 
+  if (!trace.empty()) {
+    std::ofstream rows(trace / "detections.csv");
+    rows.exceptions(std::ios::failbit | std::ios::badbit);
+    rows << "camera,index,x,y,r\n" << std::setprecision(17);
+    for (std::size_t cam = 0; cam < n_cam; ++cam) {
+      if (!camera_models[cam]->is_active) continue;
+      for (std::size_t i = 0; i < o2d_list_all[cam].size(); ++i) {
+        const auto &p = static_cast<const Bubble2D &>(*o2d_list_all[cam][i]);
+        rows << cam << ',' << i << ',' << p._pt_center[0] << ',' << p._pt_center[1] << ',' << p._r_px << '\n';
+      }
+      if (keep_pixels) {
+        const auto &img = images[cam];
+        const auto rows_n = img.getDimRow(), cols_n = img.getDimCol();
+        const std::string name = "cam"+std::to_string(cam)+"-"+std::to_string(rows_n)+"x"+std::to_string(cols_n)+".f64";
+        std::ofstream raw(trace / name, std::ios::binary);
+        raw.exceptions(std::ios::failbit | std::ios::badbit);
+        raw.write(reinterpret_cast<const char *>(img.data()), static_cast<std::streamsize>(rows_n)*cols_n*sizeof(double));
+      }
+    }
+  }
+
   // 1.1) Global limiting (drop randomly across active cameras)
   limit2DObjectNumber(o2d_list_all, camera_models,
                       static_cast<std::size_t>(ipr.n_obj2d_process_max));
@@ -156,6 +211,7 @@ runSingleIPRIteration(const std::vector<std::shared_ptr<Camera>> &camera_models,
     objs_out = stereo_match.match();
   }
 
+  observeMatches(trace, "matched3d", objs_out);
   const clock_t t_match_end = clock();
   const double t_sec = double(t_match_end - t_match_start) / CLOCKS_PER_SEC;
 
@@ -200,6 +256,7 @@ runSingleIPRIteration(const std::vector<std::shared_ptr<Camera>> &camera_models,
   }
 
   if (objs_out.empty()) {
+    observeMatches(trace, "accepted3d", objs_out);
     std::cout << "\n";
     return objs_out;
   }
@@ -213,6 +270,7 @@ runSingleIPRIteration(const std::vector<std::shared_ptr<Camera>> &camera_models,
 
   // 4) remove ghost and repeated objects
   filterOutInvalid(objs_out, flags);
+  observeMatches(trace, "accepted3d", objs_out);
 
   images = shaker.calResidualImage(
       objs_out, images); // get updated images with contructed objects removed.
@@ -305,8 +363,10 @@ std::vector<std::unique_ptr<Object3D>> IPR::runIPR(ObjectConfig &cfg,
         // cfg._sm_param.tol_2d_px = tol_2d_px_orig + 1.0 / loops * loop; // 1.0
         // is used for "double" calculation
 
+        const auto trace = observationPath(_observation_frame, ids, loop, cfg.kind());
+        const bool keep_pixels = _observation_frame == 2 && ids == std::vector<int>{1, 2, 3} && loop == 0;
         auto objs = runSingleIPRIteration(_cam_list, images,
-                                          cfg); // images will be updated for every loop.
+                                          cfg, trace, keep_pixels); // images will be updated for every loop.
 
         if (calibration_loop) {
           cfg._sm_param.match_cam_count =

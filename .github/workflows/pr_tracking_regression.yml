@@ -50,6 +50,32 @@ jobs:
         run: |
           python test/inputs/test_STB/run_pr_tracking_regression.py
 
+      - name: Observe the first nine frames of the public Bubble fixture
+        env:
+          OPENLPT_BUBBLE_TRACE_DIR: ${{ github.workspace }}/bubble-trace
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+          folder = Path("test/inputs/test_STB_Bubble").resolve()
+          text = (folder / "config.txt").read_text()
+          assert text.count("\n0,99\n") == 1 and text.count("../../results/test_STB_Bubble/") == 1
+          config = folder / "observer-0-8.txt"
+          config.write_text(text.replace("\n0,99\n", "\n0,8\n").replace("../../results/test_STB_Bubble/", "../../results/bubble-first-nine/"))
+          subprocess.run([sys.executable, "openlpt.py", str(config)], check=True)
+          PY
+
+      - name: Save early-frame observations from the public fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-bubble-first-nine
+          path: |
+            bubble-trace/
+            test/results/bubble-first-nine/InitialTrack/
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Run fixed test_STB_Bubble tracking regression gate
         run: |
           python test/inputs/test_STB_Bubble/run_pr_tracking_regression.py
@@ -63,3 +89,12 @@ jobs:
             test/inputs/test_STB/e2e_metrics.json
             test/inputs/test_STB_Bubble/e2e_metrics.json
           if-no-files-found: ignore
+
+      - name: Save final Bubble tracks from the public fixture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-bubble-scientific-outputs
+          path: test/results/test_STB_Bubble/
+          retention-days: 7
+          if-no-files-found: error

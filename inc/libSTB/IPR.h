@@ -31,8 +31,8 @@ class IPR
 {
 public:
     // Cameras are referenced (non-owning). Their is_active flags will be toggled in runIPR().
-    explicit IPR(std::vector<std::shared_ptr<Camera>>& camera_models)
-        : _cam_list(camera_models) {}
+    explicit IPR(std::vector<std::shared_ptr<Camera>>& camera_models, int observation_frame = -1)
+        : _cam_list(camera_models), _observation_frame(observation_frame) {}
 
     ~IPR() = default;
     NONCOPYABLE_MOVABLE(IPR)
@@ -54,6 +54,7 @@ public:
 
 private:
     std::vector<std::shared_ptr<Camera>>& _cam_list;
+    int _observation_frame;
 };
 
 #endif // IPR_H
