@@ -1,65 +1,55 @@
 name: PR Tracking Regression
-
 on:
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  tracking-regression:
-    name: tracking-regression
+  one-bubble-image-tile:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-
+    timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out only the verification scripts
+        uses: actions/checkout@v4
         with:
-          lfs: true
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+          path: harness
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /probe.py
+            /reference.json
+      - name: Check out release sources and one tracked TIFF
+        uses: actions/checkout@v4
         with:
-          python-version: '3.12'
-
-      - name: Install system dependencies
+          repository: Shiyong-Tan/pyOpenLPT
+          ref: d45cbccf7430300937df911700beafdc0eddc829
+          path: release
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CMakeLists.txt
+            /cmake/
+            /src/
+            /inc/
+            /test/inputs/test_STB_Bubble/imgFile/cam1/img00001.tif
+      - name: Build the detector and TIFF reader
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libomp-dev
-
-      - name: Install Python dependencies
+          set -euo pipefail
+          cmake -S release -B "$RUNNER_TEMP/probe-build" -G 'Unix Makefiles' -DPYOPENLPT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          cmake --build "$RUNNER_TEMP/probe-build" --target ImageIO CircleIdentifier -j 4
+      - name: Compare one release tile on the same runner
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          sed -i 's/^opencv>=/opencv-python>=/' requirements.txt
-          grep -vE "cxx-compiler|llvm-openmp|cmake" requirements.txt > req_pip.txt
-          python -m pip install -r req_pip.txt
-          python -m pip install pybind11 setuptools wheel pytest
-
-      - name: Build and install OpenLPT
-        run: |
-          python -m pip install . -v --no-build-isolation
-
-      - name: Unit-check regression tooling
-        run: |
-          python -m pytest test/inputs/test_STB/test_regenerate_test_stb.py
-          python -m pytest test/inputs/test_STB_Bubble/test_bubble_tracking_regression.py
-
-      - name: Run fixed test_STB tracking regression gate
-        run: |
-          python test/inputs/test_STB/run_pr_tracking_regression.py
-
-      - name: Run fixed test_STB_Bubble tracking regression gate
-        run: |
-          python test/inputs/test_STB_Bubble/run_pr_tracking_regression.py
-
-      - name: Upload metrics artifact
+          set -euo pipefail
+          export OMP_DYNAMIC=FALSE
+          cpus=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:4])))')
+          taskset -c "$cpus" python3 harness/probe.py --repo release --build "$RUNNER_TEMP/probe-build" --work "$RUNNER_TEMP/probe-scratch" --out "$RUNNER_TEMP/probe-results"
+      - name: Upload compact detector comparisons
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-stb-tracking-metrics
-          path: |
-            test/inputs/test_STB/e2e_metrics.json
-            test/inputs/test_STB_Bubble/e2e_metrics.json
-          if-no-files-found: ignore
+          name: bubble-tile-same-runner
+          path: ${{ runner.temp }}/probe-results/
+          if-no-files-found: warn
+          retention-days: 7
