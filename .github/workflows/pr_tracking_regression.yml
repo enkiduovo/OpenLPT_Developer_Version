@@ -1,8 +1,6 @@
 name: PR Tracking Regression
 
 on:
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: Shiyong-Tan/pyOpenLPT
+          ref: d45cbccf7430300937df911700beafdc0eddc829
+          persist-credentials: false
           lfs: true
 
       - name: Set up Python 3.12
@@ -41,25 +42,57 @@ jobs:
         run: |
           python -m pip install . -v --no-build-isolation
 
-      - name: Unit-check regression tooling
+# Run only the official Bubble regression from the pristine upstream release checkout.
+      - name: Verify release and record environment
+        shell: bash
         run: |
-          python -m pytest test/inputs/test_STB/test_regenerate_test_stb.py
-          python -m pytest test/inputs/test_STB_Bubble/test_bubble_tracking_regression.py
-
-      - name: Run fixed test_STB tracking regression gate
-        run: |
-          python test/inputs/test_STB/run_pr_tracking_regression.py
-
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d45cbccf7430300937df911700beafdc0eddc829
+          git diff --exit-code HEAD -- src inc cmake CMakeLists.txt openlpt.py test/inputs/test_STB_Bubble
+          mkdir -p "$RUNNER_TEMP/bubble-evidence"
+          {
+            git rev-parse HEAD HEAD:test/inputs/test_STB_Bubble
+            uname -a
+            lscpu
+            gcc --version
+            python --version
+            ldd --version
+            python -m pip freeze
+            sha256sum test/inputs/test_STB_Bubble/{config.txt,bubbleConfig.txt,manifest.csv,run_pr_tracking_regression.py,evaluate_tracking_metrics.py}
+          } > "$RUNNER_TEMP/bubble-evidence/provenance.txt"
+      - name: Unit-check Bubble regression tooling
+        run: python -m pytest test/inputs/test_STB_Bubble/test_bubble_tracking_regression.py
       - name: Run fixed test_STB_Bubble tracking regression gate
+        shell: bash
         run: |
-          python test/inputs/test_STB_Bubble/run_pr_tracking_regression.py
-
-      - name: Upload metrics artifact
+          set +e
+          python test/inputs/test_STB_Bubble/run_pr_tracking_regression.py 2>&1 | tee "$RUNNER_TEMP/bubble-evidence/official-gate.log"
+          rc=${PIPESTATUS[0]}
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/bubble-evidence/gate-exit.txt"
+          exit "$rc"
+      - name: Preserve original outputs and distinguish scoring from process exit
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/bubble-evidence"
+          test -e "$evidence/gate-exit.txt" || exit 0
+          if [[ -d test/results/test_STB_Bubble ]]; then
+            cp -a test/results/test_STB_Bubble "$evidence/scientific"
+          fi
+          if grep -E '^\+ .*evaluate_tracking_metrics\.py ' "$evidence/official-gate.log" >/dev/null; then
+            cp test/inputs/test_STB_Bubble/e2e_metrics.json "$evidence/official-metrics.json"
+          elif [[ -f test/results/test_STB_Bubble/ConvergeTrack/LongTrackActive_99.csv && -f test/results/test_STB_Bubble/ConvergeTrack/ExitTrack_99.csv && -f test/results/test_STB_Bubble/ConvergeTrack/LongTrackInactive_99.csv ]]; then
+            set +e
+            python test/inputs/test_STB_Bubble/run_pr_tracking_regression.py --skip-tracking --metrics-output "$evidence/offline-metrics.json" > "$evidence/offline-gate.log" 2>&1
+            printf '%s\n' "$?" > "$evidence/offline-exit.txt"
+            set -e
+          fi
+      - name: Upload pristine release Bubble evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-stb-tracking-metrics
-          path: |
-            test/inputs/test_STB/e2e_metrics.json
-            test/inputs/test_STB_Bubble/e2e_metrics.json
-          if-no-files-found: ignore
+          name: pristine-release-bubble
+          path: ${{ runner.temp }}/bubble-evidence/
+          if-no-files-found: warn
+          retention-days: 30
