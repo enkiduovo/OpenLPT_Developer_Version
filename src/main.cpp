@@ -70,27 +70,54 @@ int run_openlpt(const std::string &config_path) {
     std::vector<STB> stb_objects;
     stb_objects.reserve(basic_settings._object_types.size());
     BasicSetting object_settings = basic_settings;
-    fs::path resume_dir = fs::path(basic_settings._load_track_path).lexically_normal();
-    if (resume_dir.has_relative_path() && !resume_dir.has_filename())
-      resume_dir = resume_dir.parent_path();
-    const bool exact_resume = basic_settings._load_track &&
-                              fs::exists(resume_dir / "CheckpointComplete.txt");
+    std::vector<fs::path> resume_dirs;
+    if (basic_settings._load_track) {
+      fs::path resume_dir =
+          fs::path(basic_settings._load_track_path).lexically_normal();
+      if (resume_dir.has_relative_path() && !resume_dir.has_filename())
+        resume_dir = resume_dir.parent_path();
+      const auto group_dir = resume_dir.parent_path();
+      const auto checkpoint_root = group_dir.parent_path();
+      const std::string group_name = group_dir.filename().string();
+      const std::string frame = std::to_string(basic_settings._load_track_frame);
+      // The save may have been moved or its completion marker may be missing.
+      const bool in_checkpoint_tree =
+          group_name.starts_with("object_") && group_name.size() > 7 &&
+          group_name.find_first_not_of("0123456789", 7) == std::string::npos &&
+          resume_dir.filename() == "frame_" + frame;
+      const auto has_checkpoint_state = [&frame](const fs::path &dir) {
+        return fs::exists(dir / "CheckpointComplete.txt") ||
+               fs::exists(dir / ("LongTrackInactivePending_" + frame + ".csv")) ||
+               fs::exists(dir / ("ExitTrackPending_" + frame + ".csv")) ||
+               fs::exists(dir / "BubbleRefExact.bin");
+      };
+      const bool group_paths = basic_settings._object_types.size() > 1 &&
+          (group_name == "object_0" || in_checkpoint_tree ||
+           has_checkpoint_state(resume_dir));
+      for (size_t i = 0; i < basic_settings._object_types.size(); ++i) {
+        fs::path dir = resume_dir;
+        if (group_paths) {
+          dir = checkpoint_root / ("object_" + std::to_string(i)) /
+                resume_dir.filename();
+        }
+        resume_dirs.push_back(dir);
+      }
+      if (in_checkpoint_tree || std::any_of(resume_dirs.begin(), resume_dirs.end(),
+                                             has_checkpoint_state)) {
+        for (const auto &dir : resume_dirs) {
+          if (!fs::is_regular_file(dir / "CheckpointComplete.txt")) {
+            THROW_FATAL_CTX(ErrorCode::IOfailure, "Incomplete object checkpoint:",
+                            dir.string());
+          }
+        }
+      }
+    }
     for (size_t i = 0; i < basic_settings._object_types.size(); ++i) {
       const std::string &type = basic_settings._object_types[i];
       const std::string &obj_config_path =
           basic_settings._object_config_paths[i];
       if (basic_settings._load_track) {
-        fs::path object_dir = resume_dir;
-        if (basic_settings._object_types.size() > 1 &&
-            (exact_resume || resume_dir.parent_path().filename() == "object_0")) {
-          object_dir = resume_dir.parent_path().parent_path() /
-                       ("object_" + std::to_string(i)) / resume_dir.filename();
-        }
-        if (exact_resume && !fs::exists(object_dir / "CheckpointComplete.txt")) {
-          THROW_FATAL_CTX(ErrorCode::IOfailure, "Incomplete object checkpoint:",
-                          object_dir.string());
-        }
-        object_settings._load_track_path = object_dir.string();
+        object_settings._load_track_path = resume_dirs[i].string();
       }
       // Bubble configuration restores its reference image during construction.
       auto &stb = stb_objects.emplace_back(object_settings, type, obj_config_path);

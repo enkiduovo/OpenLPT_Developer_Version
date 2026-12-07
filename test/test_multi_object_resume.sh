@@ -87,3 +87,48 @@ for variant in with_slash without_slash; do
   diff -qr --exclude=Checkpoints uninterrupted "$variant"
   echo "PASS $variant: both groups' frame-500 checkpoints and scientific outputs match byte-for-byte"
 done
+
+# An explicit exact resume must verify every group's marker before restoring any group.
+for variant in missing_first missing_second moved_root renamed_frame; do
+  cp -r paused "$variant"
+  root="$variant/Checkpoints"
+  group=object_0
+  frame_dir=frame_499
+  case "$variant" in
+    missing_second) group=object_1 ;;
+    moved_root) mv "$root" "$variant/Archive"; root="$variant/Archive" ;;
+    renamed_frame)
+      frame_dir=snapshot
+      for object in object_0 object_1; do
+        mv "$root/$object/frame_499" "$root/$object/$frame_dir"
+      done ;;
+  esac
+  marker="$root/$group/$frame_dir/CheckpointComplete.txt"
+  mv "$marker" "$marker.withheld"
+  write_config "$variant" 1,499 "$root/object_0/$frame_dir/"
+  if "${command[@]}" "$variant.txt" > "$variant.log" 2>&1; then
+    echo "Unexpected successful resume without the $group completion marker" >&2
+    exit 1
+  else
+    test "$?" -eq 1
+  fi
+  grep -Fq 'Incomplete object checkpoint:' "$variant.log"
+  if grep -q 'Loaded complete frame-boundary checkpoint' "$variant.log"; then
+    echo "A group was restored before all completion markers were checked" >&2
+    exit 1
+  fi
+  test ! -e "$variant/Checkpoints/object_0/frame_500"
+  test ! -e "$variant/Checkpoints/object_1/frame_500"
+  echo "PASS $variant: rejected before restoring either group"
+done
+
+# A genuine legacy Bubble export has active CSVs and integer TIFF references.
+mkdir legacy-export
+cp -r uninterrupted/ConvergeTrack legacy-export/
+cp uninterrupted/BubbleRefImg_*.tif legacy-export/
+write_config legacy 1,500 legacy-export/ConvergeTrack/
+sed -i -e 's/^Tracer,Bubble$/Bubble/' -e '/^tracerConfig.txt$/d' legacy.txt
+run_backend legacy
+grep -Fq 'Loaded legacy TIFF bubble reference images' legacy.log
+grep -Eq 'Active long tracks: [1-9][0-9]*' legacy.log
+echo "PASS legacy: restored active Bubble tracks and TIFF reference images"
